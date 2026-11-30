@@ -1,61 +1,121 @@
 # Encrypted IoT Device Fingerprinting
 
-## Dataset Selection
+Identifying smart-home devices from the timing of their network traffic alone, without reading packet contents, and
+flagging devices the model has never seen.
 
-### Chosen Devices (5)
-| Device | MAC | Rationale |
+The pipeline takes per-device packet captures, keeps only timestamps, packet sizes and direction, turns the gaps
+between packets into fixed-size windows, and extracts wavelet (DWT) and plain statistical features from them. A
+Random Forest names the device, and a variational autoencoder (VAE) trained on known devices decides whether a window
+looks like a known device at all. Windows the VAE rejects are blocked. The rest are passed to the classifier.
+
+**Status:** Phase 1 (offline pipeline and evaluation) is complete. Phase 2 has not been started; the `src/attacks/`,
+`src/dashboard/` and `configs/phase2_config.yaml` files are empty placeholders.
+
+## Results (Phase 1, held-out test split)
+
+| | Accuracy | Macro F1 |
+|---|---:|---:|
+| Random Forest on raw statistical features | 99.3% | 0.994 |
+| Random Forest on DWT features | 93.4% | 0.940 |
+
+Open-set check with the VAE (latent size 16, threshold at the 99th percentile of known-device validation error):
+
+- 0.9% of known-device test windows were wrongly flagged as unknown.
+- With BelkinWemoMotionSensor held out as the "unknown" device, only 3.2% of its windows were flagged. Its traffic
+  timing is too close to the known devices for the VAE to separate.
+- TPLinkSmartPlug, which has very long idle gaps, was flagged every time in the comparison runs, so the final engine
+  treats it as the unseen device.
+
+Final routing (Step 9): 10 of 1,058 known-device test windows were blocked, and accuracy on the known set was 94.0%
+overall and 94.2% on the windows the VAE let through.
+
+Raw statistics beat DWT on this clean traffic. DWT was kept because the plan was to test it under timing jitter in
+Phase 2, where it hasn't been measured yet. The numbers above come from the JSON files in `results/`.
+
+## Data
+
+Five devices from per-device pcap captures recorded between September 2016 and April 2017: AmazonEcho,
+BelkinWemoMotionSensor, PhilipsHue, SamsungCamera and TPLinkSmartPlug. The window used is 22 to 24 November 2016,
+picked by profiling daily packet counts so that all five devices were active at the same time.
+
+| Device | Packets in window | Windows of 128 |
+|---|---:|---:|
+| BelkinWemoMotionSensor | 381,530 | ~2,981 |
+| PhilipsHue | 228,268 | ~1,783 |
+| SamsungCamera | 182,589 | ~1,426 |
+| AmazonEcho | 174,982 | ~1,367 |
+| TPLinkSmartPlug | 8,503 | ~66 |
+
+NestProtectSmokeAlarm was dropped. 95% of its 702,949 packets fall on a single day (2 March 2017) and every other day
+has only a few hundred packets, which is not enough for even a handful of windows.
+
+The raw pcap files are not in the repository (`data/raw/` is git-ignored). The processed CSVs, feature files,
+scalers, split assignments and trained models are included.
+
+## Pipeline
+
+Each step is a script under `src/` that reads `configs/phase1_config.yaml` and writes its output to `data/` or a
+timestamped folder in `results/`.
+
+| Step | Script | What it does |
 |---|---|---|
-| AmazonEcho | 44:65:0d:56:cc:d3 | Strong, consistent traffic |
-| BelkinWemoMotionSensor | ec:1a:59:83:28:11 | Strong, consistent traffic |
-| PhilipsHue | 00:17:88:2b:9a:25 | Strong, consistent traffic |
-| SamsungCamera | 00:16:6c:ab:6b:88 | Strong, consistent traffic |
-| TPLinkSmartPlug | 50:c7:bf:00:56:39 | Lower volume but sufficient |
+| 1 | `notebooks/step1_explore.py`, `step1b_density_profile.py` | Read-only exploration and daily packet-density profiling |
+| 2 | `src/preprocessing.py` | Parses pcapng with dpkt, keeps timestamp, size and direction, drops MAC and IP addresses |
+| 3 | `src/iat.py` | Computes inter-arrival times per device |
+| 4 | `src/windowing.py` | Applies `log(1 + IAT)`, cuts non-overlapping 128-packet windows, tags each with a 1-hour time block |
+| 5 | `src/features_dwt.py` | 20 DWT features (db4, level 3) and 13 raw statistical features per window |
+| 6 | `src/splits.py` | 70/15/15 split by time block with an automatic overlap check, scaler fit on train only |
+| 7 | `src/classifier.py` | Random Forest on DWT and raw features, side-by-side comparison |
+| 8 | `src/vae.py`, `vae_sweep.py`, `vae_compare.py` | VAE anomaly scoring, latent-size sweep (2 to 16), DWT vs raw comparison |
+| 9 | `src/pipeline.py` | Final engine: VAE blocks or verifies, classifier labels what's verified |
 
-### Excluded Device
-**NestProtectSmokeAlarm** (MAC 18:b4:30:25:be:e4) was excluded after Step 1 density profiling. 95.2% of its 702,949 total packets (669,491) were concentrated on a single anomalous day (March 2, 2017). On all other 148 active days across the 6-month capture, it produced only ~200–400 packets/day — far too few to form even a handful of 128-packet windows. This is consistent with NestProtect's role as a smoke alarm that sends periodic heartbeats with one burst event. Including it would yield a class with ~1–5 training samples, which is statistically meaningless for classification.
+## Design decisions
 
-### Capture Window: November 22–24, 2016
-This 3-day window was selected after profiling packet density per day across the full capture range (Sept 2016 – April 2017) for all candidate devices. Nov 22–24 maximizes simultaneous traffic across all 5 chosen devices:
+- **No identifiers in the features.** MAC and IP addresses are used only to decide packet direction and are never
+  written out. The device label comes from the file name.
+- **Leakage-safe splits.** Windows are split by contiguous 1-hour time blocks, not shuffled, and a check confirms that
+  no block appears in more than one split. Scalers are fit on the training split only.
+- **`log(1 + IAT)` instead of percentile clipping.** A clip threshold computed before splitting would leak test data
+  into preprocessing. A fixed log transform has no learned parameters and still squeezes gaps from microseconds to
+  minutes into a usable range, without throwing away real long idle periods.
+- **Non-overlapping windows, incomplete windows dropped.** Each window is an independent slice of traffic, and no
+  zero padding means no artificial edges for the wavelet transform to pick up.
+- **Test split touched once.** Model choices are tuned on validation only.
 
-| Device | Packets in Window | Min Single-Day | ~Windows of 128 |
-|---|---:|---:|---:|
-| BelkinWemoMotionSensor | 381,530 | 118,030 | ~2,981 |
-| PhilipsHue | 228,268 | 69,921 | ~1,783 |
-| SamsungCamera | 182,589 | 52,676 | ~1,426 |
-| AmazonEcho | 174,982 | 57,305 | ~1,367 |
-| TPLinkSmartPlug | 8,503 | 2,817 | ~66 |
+## Running it
 
-## Step 3: IAT Transform Decision
+Python 3.10+ recommended.
 
-- **Transform**: `log(1 + IAT)` (`iat_transform: log1p` in config). Applied to raw IAT values before windowing.
-- **Why log-transform, not percentile clipping**: Computing a percentile-based clip threshold (e.g., P99) from the full device dataset before the train/val/test split (Step 6) would leak validation/test information into a preprocessing decision — the same violation Hard Rule 3 prohibits for scalers. A log-transform `log(1 + IAT)` avoids this entirely, since it is a fixed mathematical function with no data-derived parameters, while still compressing the multi-order-of-magnitude dynamic range (microseconds to minutes) into a DWT-friendly range.
-- **Preserves real signal**: Genuine long idle gaps (e.g., TPLinkSmartPlug's ~4-minute heartbeat intervals) are compressed, not discarded — they remain available as real behavioral signal for the classifier. Any remaining feature-level scale differences will be handled by the per-feature scaler in Step 6, fit on the training split only.
+```bash
+pip install -r requirements.txt
+```
 
-## Step 4: Windowing and Padding Decisions
+To rebuild from scratch, put the device pcap files in `data/raw/` (file names are listed in
+`src/preprocessing.py`) and run the steps in order:
 
-- **Window Size and Step**: `window_size` is set to `128` and `window_step` is set to `128`. This means windows are strictly non-overlapping. This decision was made to ensure that each window represents a completely independent slice of traffic (no data leakage or shared packets between adjacent windows), which simplifies the strict session/time-block splitting required by the project rules.
-- **Handling Incomplete Windows**: `pad_incomplete_windows` is set to `false`. The final incomplete window for any device is dropped rather than zero-padded. This prevents the Discrete Wavelet Transform (DWT) from extracting artificial edge artifacts from the padding boundary, which could pollute the signal with synthetic features not actually present in the device's traffic.
+```bash
+python src/preprocessing.py
+python src/iat.py
+python src/windowing.py
+python src/features_dwt.py
+python src/splits.py
+python src/classifier.py
+python src/vae.py
+python src/pipeline.py
+```
 
-## Step 8: Open-Set Detection (Diagnostic vs Final Engine)
+Steps 5 onward also run on the feature files already in `data/features/`.
 
-During Step 8, we evaluated the VAE on two different held-out devices. 
-- **TPLinkSmartPlug** (extreme IAT outlier): Detected 100% of the time as anomalous by both DWT and Raw Stats.
-- **BelkinWemoMotionSensor** (subtle IAT differences): Detected only 3.23% (DWT) and 14.28% (Raw Stats) of the time.
+To view the Phase 1 results as a report:
 
-**Diagnostic Finding:** The VAE struggles to detect subtle unknown devices on clean traffic, with raw features outperforming DWT features. This limitation is noted as a diagnostic finding. However, for the final deployed decision engine (Step 9), the known/unknown boundary is established by treating the easily-detected **TPLinkSmartPlug** as the genuine unseen/unknown device, ensuring consistency between the classifier's known set and the VAE's known set.
+```bash
+streamlit run phase1_report_app.py
+```
 
-## Phase 1 Complete: Hyperparameter consolidation
+## Tech
 
-For a transparent record of all configuration decisions made during Phase 1:
+Python, NumPy, pandas, SciPy, PyWavelets, scikit-learn, PyTorch, dpkt, Streamlit, Plotly.
 
-- **Device Subset**: `AmazonEcho`, `BelkinWemoMotionSensor`, `PhilipsHue`, `SamsungCamera`, `TPLinkSmartPlug`
-- **Excluded Device**: `NestProtectSmokeAlarm` excluded due to 95% of traffic concentrated on a single anomalous day (insufficient samples elsewhere).
-- **Date Window**: `November 22–24, 2016` (selected via density profiling to guarantee sufficient simultaneous traffic across the subset).
-- **IAT Transform**: `log(1 + IAT)` (chosen instead of percentile clipping to avoid data leakage before splits, preserving extreme idle gaps natively).
-- **Window Size/Step**: `128` size, `128` step (strictly non-overlapping).
-- **Incomplete Windows**: Dropped (`pad_incomplete_windows: false`) to avoid artificial padding artifacts in the frequency domain.
-- **DWT Config**: Wavelet `db4`, Decomposition level `3`.
-- **Classification Performance**: Raw stats outperformed DWT (99.3% vs 93.4%) on clean traffic. DWT carried forward as it is expected to shine under Phase 2 jitter conditions.
-- **VAE Architecture**: `latent_dim = 16`. Ablation proved smaller bottlenecks (e.g. 2) degraded detection capability by increasing baseline reconstruction error uniformly.
-- **Unknown Device Simulation**: `TPLinkSmartPlug` was entirely held out from the final VAE and Classifier training in Step 9 because its extreme IAT pattern provides a clear signal, ensuring the final engine boundary is sharp. (Subtle anomalies like Belkin were proven much harder for the VAE).
-- **VAE Threshold**: 99th percentile of the known-device validation split.
+---
+
+Built by [Yash Lohiya](https://yashlohiya11.github.io).
