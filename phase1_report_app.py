@@ -2,9 +2,8 @@
 Phase 1 Report — Encrypted IoT Device Fingerprinting
 Run locally with:  streamlit run phase1_report_app.py
 
-Place this file at the project root (NOT inside src/dashboard/ — that folder
-is reserved for the Phase 2 live admin dashboard, this is a static Phase 1
-results report).
+Keep this file at the project root. It is a static report of the Phase 1
+results; the live admin dashboard planned for Phase 2 doesn't exist yet.
 """
 
 import streamlit as st

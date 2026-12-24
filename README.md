@@ -1,15 +1,17 @@
 # Encrypted IoT Device Fingerprinting
 
 Identifying smart-home devices from the timing of their network traffic alone, without reading packet contents, and
-flagging devices the model has never seen.
+trying to flag devices the model has never seen.
 
 The pipeline takes per-device packet captures, keeps only timestamps, packet sizes and direction, turns the gaps
 between packets into fixed-size windows, and extracts wavelet (DWT) and plain statistical features from them. A
 Random Forest names the device, and a variational autoencoder (VAE) trained on known devices decides whether a window
 looks like a known device at all. Windows the VAE rejects are blocked. The rest are passed to the classifier.
 
-**Status:** Phase 1 (offline pipeline and evaluation) is complete. Phase 2 has not been started; the `src/attacks/`,
-`src/dashboard/` and `configs/phase2_config.yaml` files are empty placeholders.
+**Status:** Phase 1 (offline pipeline and evaluation) is complete. Phase 2 (timing jitter, more devices, a live
+dashboard) has not been started.
+
+There's a longer write-up, with figures, on [my website](https://yashlohiya11.github.io/work/iot-fingerprinting/).
 
 ## Results (Phase 1, held-out test split)
 
@@ -22,29 +24,35 @@ Open-set check with the VAE (latent size 16, threshold at the 99th percentile of
 
 - 0.9% of known-device test windows were wrongly flagged as unknown.
 - With BelkinWemoMotionSensor held out as the "unknown" device, only 3.2% of its windows were flagged. Its traffic
-  timing is too close to the known devices for the VAE to separate.
-- TPLinkSmartPlug, which has very long idle gaps, was flagged every time in the comparison runs, so the final engine
-  treats it as the unseen device.
+  timing is too close to the known devices for the VAE to separate. Raw statistical features raised that to 14.3%,
+  which is still far too low.
+- TPLinkSmartPlug was flagged every time in the comparison runs, so the final engine treats it as the unseen device.
+  It is the easy case: 128 packets typically take it about an hour, against two to three and a half minutes for the
+  other four.
+- So the detector caught one of the two devices it was tested on.
 
 Final routing (Step 9): 10 of 1,058 known-device test windows were blocked, and accuracy on the known set was 94.0%
 overall and 94.2% on the windows the VAE let through.
 
 Raw statistics beat DWT on this clean traffic. DWT was kept because the plan was to test it under timing jitter in
-Phase 2, where it hasn't been measured yet. The numbers above come from the JSON files in `results/`.
+Phase 2, where it hasn't been measured yet. The numbers above come from the JSON files in `results/`, except the
+14.3%, which `src/vae_compare.py` prints.
 
 ## Data
 
-Five devices from per-device pcap captures recorded between September 2016 and April 2017: AmazonEcho,
-BelkinWemoMotionSensor, PhilipsHue, SamsungCamera and TPLinkSmartPlug. The window used is 22 to 24 November 2016,
-picked by profiling daily packet counts so that all five devices were active at the same time.
+Five devices from [UNSW-IoTraffic](https://doi.org/10.5061/dryad.w0vt4b94b), a public dataset by UNSW Sydney:
+AmazonEcho, BelkinWemoMotionSensor, PhilipsHue, SamsungCamera and TPLinkSmartPlug. It holds one pcap capture per
+device, recorded between September 2016 and April 2017. The window used here is 22 to 24 November 2016, picked by
+profiling daily packet counts so that all five devices were active at the same time.
 
 | Device | Packets in window | Windows of 128 |
 |---|---:|---:|
-| BelkinWemoMotionSensor | 381,530 | ~2,981 |
-| PhilipsHue | 228,268 | ~1,783 |
-| SamsungCamera | 182,589 | ~1,426 |
-| AmazonEcho | 174,982 | ~1,367 |
-| TPLinkSmartPlug | 8,503 | ~66 |
+| BelkinWemoMotionSensor | 376,601 | 2,942 |
+| PhilipsHue | 229,885 | 1,795 |
+| SamsungCamera | 183,539 | 1,433 |
+| AmazonEcho | 175,410 | 1,370 |
+| TPLinkSmartPlug | 8,544 | 66 |
+| **Total** | **973,979** | **7,606** |
 
 NestProtectSmokeAlarm was dropped. 95% of its 702,949 packets fall on a single day (2 March 2017) and every other day
 has only a few hundred packets, which is not enough for even a handful of windows.
